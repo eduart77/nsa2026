@@ -1,0 +1,182 @@
+name: nsa2026
+
+x-web-common: &web-common
+  build: ./web
+  restart: unless-stopped
+  environment:
+    DB_MASTER_HOST: db-master
+    DB_SLAVE_HOST: db-slave
+    DB_NAME: ${MYSQL_DATABASE}
+    DB_USER: ${MYSQL_USER}
+    DB_PASSWORD: ${MYSQL_PASSWORD}
+    REDIS_HOST: ${REDIS_HOST}
+    REDIS_PORT: ${REDIS_PORT}
+    SMTP_HOST: ${SMTP_HOST}
+    SMTP_PORT: ${SMTP_PORT}
+    SMTP_FROM: ${SMTP_FROM}
+    APP_DOMAIN: ${APP_DOMAIN}
+    APP_BASE_URL: ${APP_BASE_URL}
+    APP_SECRET: ${APP_SECRET}
+  volumes:
+    - ./web/src:/var/www/html
+  networks: [appnet]
+  depends_on:
+    db-master:
+      condition: service_healthy
+    redis:
+      condition: service_started
+    mailpit:
+      condition: service_started
+
+services:
+  # ---------------- Web replicas (1p replicas) ----------------
+  web1:
+    <<: *web-common
+    container_name: nsa-web1
+    hostname: web1
+
+  web2:
+    <<: *web-common
+    container_name: nsa-web2
+    hostname: web2
+
+  # ---------------- Database master/slave (1p + 1p) ----------------
+  db-master:
+    image: mariadb:11
+    container_name: nsa-db-master
+    restart: unless-stopped
+    command: ["--server-id=1", "--log-bin=mysql-bin", "--binlog-format=ROW", "--gtid-strict-mode=ON", "--log-slave-updates=ON"]
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MYSQL_DATABASE}
+      MARIADB_USER: ${MYSQL_USER}
+      MARIADB_PASSWORD: ${MYSQL_PASSWORD}
+      MARIADB_REPL_USER: ${MYSQL_REPL_USER}
+      MARIADB_REPL_PASSWORD: ${MYSQL_REPL_PASSWORD}
+    volumes:
+      - db_master_data:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [appnet]
+
+  db-slave:
+    image: mariadb:11
+    container_name: nsa-db-slave
+    restart: unless-stopped
+    command: ["--server-id=2", "--relay-log=mysql-relay", "--read-only=ON", "--log-bin=mysql-bin", "--binlog-format=ROW", "--gtid-strict-mode=ON", "--log-slave-updates=ON"]
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MYSQL_DATABASE}
+      MARIADB_USER: ${MYSQL_USER}
+      MARIADB_PASSWORD: ${MYSQL_PASSWORD}
+      MASTER_HOST: db-master
+      MASTER_REPL_USER: ${MYSQL_REPL_USER}
+      MASTER_REPL_PASSWORD: ${MYSQL_REPL_PASSWORD}
+    volumes:
+      - db_slave_data:/var/lib/mysql
+      - ./db/slave/init-slave.sh:/docker-entrypoint-initdb.d/zz-init-slave.sh:ro
+    depends_on:
+      db-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks: [appnet]
+
+  # ---------------- phpMyAdmin (1p) ----------------
+  phpmyadmin:
+    image: phpmyadmin:5
+    container_name: nsa-phpmyadmin
+    restart: unless-stopped
+    environment:
+      PMA_HOSTS: db-master,db-slave
+      PMA_PORTS: 3306,3306
+      PMA_ABSOLUTE_URI: ${APP_BASE_URL}/phpmyadmin/
+      UPLOAD_LIMIT: 64M
+    depends_on:
+      db-master:
+        condition: service_healthy
+    networks: [appnet]
+
+  # ---------------- nginx reverse proxy + LB + HTTPS + ACL (1p + 1p + 1p) ----------------
+  nginx:
+    image: nginx:alpine
+    container_name: nsa-nginx
+    restart: unless-stopped
+    ports:
+      - "8080:80"      # reverse proxy on 8080 (1p)
+      - "8443:443"     # HTTPS on 8443 (1p)
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+      - ./nginx/html:/usr/share/nginx/html:ro
+      - nginx_logs:/var/log/nginx
+    depends_on: [web1, web2, phpmyadmin]
+    networks: [appnet]
+
+  # ---------------- MailPit dev SMTP (0.5p mail server) ----------------
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: nsa-mailpit
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: 5000
+      MP_SMTP_AUTH_ACCEPT_ANY: 1
+      MP_SMTP_AUTH_ALLOW_INSECURE: 1
+    ports:
+      - "8025:8025"    # web UI
+    networks: [appnet]
+
+  # ---------------- Redis (0.5p shared sessions) ----------------
+  redis:
+    image: redis:7-alpine
+    container_name: nsa-redis
+    restart: unless-stopped
+    networks: [appnet]
+
+  # ---------------- GoAccess centralized log analyzer (0.5p) ----------------
+  goaccess:
+    image: allinurl/goaccess:latest
+    container_name: nsa-goaccess
+    restart: unless-stopped
+    command: >
+      /var/log/nginx/access.log
+      --log-format=COMBINED
+      --real-time-html
+      --ws-url=ws://localhost:7890
+      --port=7890
+      -o /report/index.html
+    volumes:
+      - nginx_logs:/var/log/nginx:ro
+      - ./goaccess/report:/report
+    ports:
+      - "7890:7890"
+    depends_on: [nginx]
+    networks: [appnet]
+
+  # Tiny static server to serve the GoAccess report HTML on http://localhost:7891
+  goaccess-web:
+    image: nginx:alpine
+    container_name: nsa-goaccess-web
+    restart: unless-stopped
+    volumes:
+      - ./goaccess/report:/usr/share/nginx/html:ro
+    ports:
+      - "7891:80"
+    depends_on: [goaccess]
+    networks: [appnet]
+
+volumes:
+  db_master_data:
+  db_slave_data:
+  nginx_logs:
+
+networks:
+  appnet:
+    driver: bridge

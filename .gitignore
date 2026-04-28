@@ -1,0 +1,15 @@
+.env.local
+*.log
+nginx/certs/*.key
+nginx/certs/*.crt
+nginx/certs/*.pem
+goaccess/report/*.html
+goaccess/report/*.json
+db/master/data/
+db/slave/data/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
